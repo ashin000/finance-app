@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/theme.dart';
 import '../../core/localization/app_localizations.dart';
 import '../transactions/transactions_provider.dart';
+import '../insights/daily_limit_provider.dart';
+import '../insights/daily_limit_widgets.dart';
 import 'budgets_provider.dart';
 
 class BudgetsScreen extends ConsumerWidget {
@@ -46,6 +48,13 @@ class BudgetsScreen extends ConsumerWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  // Daily limit: the one the background listener alerts on
+                  DailyLimitCard(
+                    state: ref.watch(dailyLimitProvider),
+                    onEdit: () => showDailyLimitDialog(context, ref),
+                  ),
+                  const SizedBox(height: 24),
+
                   // Total Budget Card
                   Container(
                     width: double.infinity,

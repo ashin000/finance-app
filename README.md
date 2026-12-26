@@ -2,6 +2,38 @@
 
 Flutter app with GitHub Actions for Android release builds and Firebase Hosting.
 
+## Transaction detection
+
+`android/app/src/main/kotlin/com/payvoice/ai/finance/TransactionParser.kt` decides whether a
+notification is a real bank credit/debit. It is pure Kotlin (no Android imports) so the rules
+can be unit tested on the JVM:
+
+```
+cd android && ./gradlew :app:testDebugUnitTest
+```
+
+A notification is only recorded when all of these hold:
+
+- the source app is a known UPI/bank app, or the system SMS app;
+- for SMS, the sender is a DLT/TRAI header (`AX-HDFCBK`, `VM-SBIINB-S`) or names a bank -
+  phone numbers and contact names are rejected outright;
+- for SMS, the body identifies an account **and** carries a reference/UTR;
+- the text has a completed credit/debit verb (not "failed", "requested", "will be credited");
+- an amount can be tied to that verb, and it is not a balance, OTP, reference number, masked
+  account/card digit group, date, phone number or reward-point count;
+- outside first-party app notifications the amount carries `Rs.`/`INR`/`₹`.
+
+Repeat announcements of the same payment (bank SMS plus UPI app push, or an updated
+notification being re-posted) are collapsed inside a two-minute window.
+
+## Daily spend limit
+
+`AiAdvisor` (`lib/features/insights/ai_advisor.dart`) derives a suggested daily limit from the
+ledger - the tighter of "what income allows after a 20% savings target and fixed bills" and
+"slightly under the current habit" - and turns the ledger into plain-language suggestions.
+The limit is mirrored to the native listener, which raises a "limit exceeded" notification and
+voice alert the moment a payment crosses it, even with the app closed.
+
 ## GitHub Actions deployment
 
 The workflow in `.github/workflows/deploy.yml` runs on pushes to `main` or `master`,

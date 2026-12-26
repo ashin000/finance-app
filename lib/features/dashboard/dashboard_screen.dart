@@ -6,6 +6,8 @@ import '../../core/localization/app_localizations.dart';
 import '../settings/settings_provider.dart';
 import '../transactions/transactions_provider.dart';
 import '../budgets/budgets_provider.dart';
+import '../insights/daily_limit_provider.dart';
+import '../insights/daily_limit_widgets.dart';
 import '../../services/native/method_channel_service.dart';
 import '../../main.dart';
 
@@ -44,6 +46,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   Widget build(BuildContext context) {
     final transactions = ref.watch(transactionsProvider);
     final budgetState = ref.watch(budgetsProvider);
+    final limitState = ref.watch(dailyLimitProvider);
     final l10n = ref.watch(localizationsProvider);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final textPrimary = isDark ? AppTheme.textPrimaryDark : AppTheme.textPrimaryLight;
@@ -69,29 +72,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final netSavings = totalIncome - totalExpense;
     final savingsRate = totalIncome > 0 ? (netSavings / totalIncome) * 100 : 0.0;
 
-    // Local AI Insights
-    final List<String> aiInsights = [];
-    if (totalIncome > 0) {
-      aiInsights.add("You saved ${savingsRate.toStringAsFixed(0)}% of your income this month.");
-    }
-    if (totalExpense > 0) {
-      // Find top category
-      final Map<String, double> catTotals = {};
-      for (var tx in thisMonthTransactions.where((t) => t.type == 'Expense')) {
-        catTotals[tx.category] = (catTotals[tx.category] ?? 0) + tx.amount;
-      }
-      if (catTotals.isNotEmpty) {
-        final topCat = catTotals.entries.reduce((a, b) => a.value > b.value ? a : b);
-        aiInsights.add("Your largest expense category is ${topCat.key} (₹${topCat.value.toStringAsFixed(0)}).");
-      }
-
-      // Average daily expense
-      final currentDay = now.day;
-      final avgDaily = totalExpense / currentDay;
-      aiInsights.add("Your average daily spending is ₹${avgDaily.toStringAsFixed(0)}.");
-    } else {
-      aiInsights.add("No expenses detected yet for this month. Start tracking automatically!");
-    }
+    // AI suggestions derived from the full ledger (see AiAdvisor).
+    final aiInsights = limitState.insights;
 
     return Scaffold(
       body: SafeArea(
@@ -274,6 +256,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 ),
                 const SizedBox(height: 28),
 
+                // Daily Spend Limit Card (AI suggested, enforced by the native listener)
+                DailyLimitCard(
+                  state: limitState,
+                  onEdit: () => showDailyLimitDialog(context, ref),
+                ),
+                const SizedBox(height: 24),
+
                 // Budget Tracking Card
                 Container(
                   width: double.infinity,
@@ -365,15 +354,37 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       ),
                       const SizedBox(height: 12),
                       ...aiInsights.map((insight) => Padding(
-                        padding: const EdgeInsets.only(bottom: 8.0),
+                        padding: const EdgeInsets.only(bottom: 12.0),
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text("• ", style: TextStyle(fontWeight: FontWeight.bold)),
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2.0),
+                              child: Icon(
+                                insightIcon(insight.level),
+                                size: 16,
+                                color: insightColor(insight.level),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
                             Expanded(
-                              child: Text(
-                                insight,
-                                style: const TextStyle(fontSize: 14, color: Colors.black87),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    insight.title,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color: insightColor(insight.level),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    insight.message,
+                                    style: const TextStyle(fontSize: 13, color: Colors.black87),
+                                  ),
+                                ],
                               ),
                             ),
                           ],

@@ -1,13 +1,19 @@
 package com.payvoice.ai.finance
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.speech.tts.TextToSpeech
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -18,8 +24,16 @@ class NotificationService : NotificationListenerService(), TextToSpeech.OnInitLi
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
 
+    companion object {
+        const val CHANNEL_ALERTS = "payvoice_alerts"
+        const val CHANNEL_TRANSACTIONS = "payvoice_transactions"
+        private const val ALERT_NOTIFICATION_ID = 7101
+        private const val TRANSACTION_NOTIFICATION_ID = 7102
+    }
+
     override fun onCreate() {
         super.onCreate()
+        createNotificationChannels()
         initializeTTS()
         Log.d(TAG, "Notification Service Created")
     }
@@ -47,7 +61,7 @@ class NotificationService : NotificationListenerService(), TextToSpeech.OnInitLi
 
     private fun updateTTSLanguage() {
         if (!isTtsReady || tts == null) return
-        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        val prefs = flutterPrefs()
         val langCode = prefs.getString("flutter.language", "en") ?: "en"
         val locale = when (langCode) {
             "hi" -> Locale("hi", "IN")
@@ -62,357 +76,183 @@ class NotificationService : NotificationListenerService(), TextToSpeech.OnInitLi
         }
     }
 
+    private fun flutterPrefs(): SharedPreferences =
+        getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         super.onNotificationPosted(sbn)
         if (sbn == null) return
 
-        val packageName = sbn.packageName
+        val sourcePackage = sbn.packageName
+        // Never react to our own alerts - that would feed spend back into itself.
+        if (sourcePackage == packageName) return
+
         val extras = sbn.notification.extras
         val title = extras.getCharSequence("android.title")?.toString()
-        val text = (extras.getCharSequence("android.text")
-            ?: extras.getCharSequence("android.bigText")
+        val text = (extras.getCharSequence("android.bigText")
+            ?: extras.getCharSequence("android.text")
             ?: extras.getCharSequence("android.infoText")
             ?: extras.getCharSequence("android.subText")
             ?: title)?.toString()
 
-        Log.d(TAG, "Notification received from package: $packageName")
-        Log.d(TAG, "Title: $title | Text: $text")
-
         if (text.isNullOrEmpty()) return
 
-        // Check if package is enabled for parsing
-        if (!isPackageEnabled(packageName)) {
-            Log.d(TAG, "Package $packageName is disabled. Skipping.")
+        if (!isPackageEnabled(sourcePackage)) {
+            Log.d(TAG, "Package $sourcePackage is not a supported/enabled money source. Skipping.")
             return
         }
 
-        // Parse notification
-        val parsed = parseNotification(title, text, packageName)
-        if (parsed != null) {
-            Log.d(TAG, "Parsed Transaction: Amount=${parsed.amount}, Type=${parsed.type}")
-            
-            // Store transaction locally
-            saveTransactionToSharedPrefs(parsed)
-
-            // Trigger TTS if enabled
-            speakTransaction(parsed)
-
-            // Notify Flutter app (if active)
-            val intent = Intent("com.payvoice.ai.NEW_TRANSACTION")
-            sendBroadcast(intent)
+        val parsed = TransactionParser.parse(title, text, sourcePackage)
+        if (parsed == null) {
+            Log.d(TAG, "Not a bank credit/debit notification. Skipping: $title | $text")
+            return
         }
+
+        val counterparty = if (parsed.sender.isNotEmpty()) parsed.sender else parsed.receiver
+        val signature = NativeStore.signatureFor(parsed.amount, parsed.type, counterparty)
+        if (NativeStore.isDuplicate(applicationContext, signature)) {
+            Log.d(TAG, "Duplicate announcement for $signature within the dedupe window. Skipping.")
+            return
+        }
+
+        Log.d(TAG, "Parsed transaction: ${parsed.type} ${parsed.amount} (confidence ${parsed.confidence})")
+
+        saveTransactionToSharedPrefs(parsed)
+        speakTransaction(parsed)
+        showTransactionNotification(parsed)
+        checkDailyLimit(parsed)
+
+        sendBroadcast(Intent("com.payvoice.ai.NEW_TRANSACTION"))
     }
 
+    /**
+     * Supported money apps only, minus anything the user switched off in Settings.
+     */
     private fun isPackageEnabled(packageName: String): Boolean {
-        val smsPackages = setOf(
-            "com.google.android.apps.messaging", // Google Messages
-            "com.samsung.android.messaging",     // Samsung Messages
-            "com.android.mms",                   // Default MMS
-            "com.android.messaging"              // Generic messages
-        )
-
-        val targetPackages = setOf(
-            "com.google.android.apps.nbu.paisa.user", // Google Pay
-            "com.google.android.apps.nbu.paisa.merchant", // Google Pay Business
-            "com.phonepe.app",                       // PhonePe
-            "net.one97.paytm",                       // Paytm
-            "in.org.npci.upiapp",                    // BHIM
-            "com.amazon.mShop.android.shopping",      // Amazon Pay
-            "co.cred.android",                       // CRED
-            "com.sbi.upi", "com.sbi.SBIOnyx", "com.sbi.yono", // SBI
-            "com.snapwork.hdfc", "com.hdfcbank.smartbuy",     // HDFC
-            "com.csg.icici", "com.icicibank.imobile",         // ICICI
-            "com.axis.mobile",                       // Axis
-            "com.msf.kbank.mobile",                  // Kotak
-            "com.canarabank.mobility",               // Canara
-            "com.indianbank.mobilebanking",          // Indian Bank
-            "com.unionbank.corporate", "com.unionbank.retail", // Union Bank
-            "com.fedmobile"                          // Federal Bank
-        )
-
-        val lowerPkg = packageName.lowercase()
-        val isFinancialOrSMS = smsPackages.contains(packageName) ||
-                               targetPackages.contains(packageName) ||
-                               lowerPkg.contains("upi") ||
-                               lowerPkg.contains("pay") ||
-                               lowerPkg.contains("wallet") ||
-                               lowerPkg.contains("money") ||
-                               lowerPkg.contains("bank") ||
-                               lowerPkg.contains("paisa")
-
-        if (!isFinancialOrSMS) {
-            return false
-        }
-
-        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-        // Check if user has explicitly toggled this package off
-        val key = "flutter.app_enabled_$packageName"
-        return prefs.getBoolean(key, true)
-    }
-    private fun isTransactionalSender(title: String?): Boolean {
-        if (title == null) return false
-        val cleanTitle = title.replace("\\s+".toRegex(), "").trim()
-        
-        // If it starts with + or has 10+ digits, or contains only digits, it's a personal number
-        if (cleanTitle.startsWith("+") || cleanTitle.matches(Regex(".*\\d{10,}.*")) || cleanTitle.matches(Regex("^\\d+$"))) {
-            return false
-        }
-        
-        val lowerTitle = title.lowercase()
-        val isTraiHeader = cleanTitle.contains("-") && cleanTitle.length in 5..12
-        val isKnownBank = lowerTitle.contains("bank") || 
-                           lowerTitle.contains("card") || 
-                           lowerTitle.contains("alert") || 
-                           lowerTitle.contains("sbi") || 
-                           lowerTitle.contains("hdfc") || 
-                           lowerTitle.contains("axis") || 
-                           lowerTitle.contains("icici") || 
-                           lowerTitle.contains("kotak") || 
-                           lowerTitle.contains("paytm") || 
-                           lowerTitle.contains("phonepe") || 
-                           lowerTitle.contains("bhim") ||
-                           lowerTitle.contains("paisa") ||
-                           lowerTitle.contains("transact") ||
-                           lowerTitle.contains("unionb") ||
-                           lowerTitle.contains("canara") ||
-                           lowerTitle.contains("indianb") ||
-                           lowerTitle.contains("fedmob")
-                           
-        return isTraiHeader || isKnownBank
+        if (!TransactionParser.isSupportedPackage(packageName)) return false
+        return flutterPrefs().getBoolean("flutter.app_enabled_$packageName", true)
     }
 
-    private fun isPromotionalOrSpam(text: String): Boolean {
-        val lowerText = text.lowercase()
-        
-        // 1. If it contains clear promotional/marketing phrases, it's spam
-        val spamPhrases = listOf(
-            "up to", "upto", "win up to", "win upto", "chance to", "stand a chance", "lucky winner", 
-            "use code", "apply coupon", "promo code", "gift voucher", "gift card", "reward points", 
-            "cashback points", "bonus points", "supercoins", "scratch card", "pre-approved", "approved for",
-            "valid till", "expires on", "expiring soon", "refer and earn", "invite friends", "refer a friend",
-            "will be credited", "will be debited", "will be deposited", "can get", "to get", "to win", 
-            "to earn", "spin to", "play to", "scratch to", "earn cashback", "instant cash loan", 
-            "get instant loan", "increase your limit", "credit limit up to"
-        )
-        
-        for (phrase in spamPhrases) {
-            if (lowerText.contains(phrase)) {
-                return true
-            }
-        }
-        
-        // 2. If it contains generic spam words but lacks strong transaction evidence, it's spam.
-        // Strong transaction evidence includes: having account/card identifiers, UTR, ref numbers, etc.
-        val hasAcctMarker = lowerText.contains("a/c") || lowerText.contains("account") || lowerText.contains("acct") || lowerText.contains("card")
-        val hasTxnMarker = lowerText.contains("utr") || lowerText.contains("ref") || lowerText.contains("txn") || lowerText.contains("transaction")
-        val isStrongTransaction = hasAcctMarker || hasTxnMarker
+    // ------------------------------------------------------------ daily limit
 
-        if (!isStrongTransaction) {
-            // General marketing words that are spam when not accompanied by account/txn markers
-            val softSpamKeywords = listOf(
-                "offer", "discount", "promo", "coupon", "bonus", "win", "earn", "loan", "recharge", "shopping"
-            )
-            for (keyword in softSpamKeywords) {
-                if (lowerText.contains(keyword)) {
-                    return true
-                }
-            }
-            
-            // "get Rs X" or "Rs X cashback" without strong transaction indicators is usually spam
-            val getCashbackRegex = Regex("(?:get|win|cashback|flat)\\s*(?:Rs\\.?|INR|₹)?\\s*\\d+", RegexOption.IGNORE_CASE)
-            if (getCashbackRegex.containsMatchIn(text)) {
-                return true
-            }
-        }
-        
-        return false
+    private fun checkDailyLimit(tx: TransactionParser.Result) {
+        if (tx.type != "Expense") return
+
+        val limit = NativeStore.dailyLimit(applicationContext)
+        val spent = NativeStore.addSpend(applicationContext, tx.amount)
+        if (limit <= 0.0) return
+        if (spent <= limit) return
+        if (NativeStore.wasLimitAlertedToday(applicationContext)) return
+
+        NativeStore.markLimitAlerted(applicationContext)
+        val over = spent - limit
+        showLimitExceededNotification(limit, spent, over)
+        speakLimitExceeded(limit, spent)
     }
 
-    private fun parseNotification(title: String?, text: String, packageName: String): ParsedTransaction? {
-        val combinedText = if (title.isNullOrEmpty()) text else "$title. $text"
-        val cleanText = combinedText.replace(Regex("\\s+"), " ")
+    private fun showLimitExceededNotification(limit: Double, spent: Double, over: Double) {
+        val body = "Today's spend ₹${money(spent)} crossed your ₹${money(limit)} daily limit by ₹${money(over)}."
+        val notification = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_stat_payvoice)
+            .setContentTitle("Daily spend limit exceeded")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$body\n\nPause non-essential payments for the rest of the day, or raise the limit in Budgets if this was planned."))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setAutoCancel(true)
+            .setContentIntent(appIntent())
+            .build()
+        notify(ALERT_NOTIFICATION_ID, notification)
+    }
 
-        if (isPromotionalOrSpam(cleanText)) {
-            Log.d(TAG, "Notification is identified as promotional or spam: $cleanText. Skipping.")
-            return null
+    private fun showTransactionNotification(tx: TransactionParser.Result) {
+        if (!NativeStore.transactionNotificationsEnabled(applicationContext)) return
+
+        val counterparty = when {
+            tx.sender.isNotEmpty() -> tx.sender
+            tx.receiver.isNotEmpty() -> tx.receiver
+            else -> tx.upiApp
+        }
+        val isCredit = tx.type != "Expense"
+        val title = if (isCredit) "₹${money(tx.amount)} received" else "₹${money(tx.amount)} paid"
+        val detail = buildString {
+            append(if (isCredit) "From $counterparty" else "To $counterparty")
+            if (tx.bank.isNotEmpty()) append(" · ${tx.bank}")
+            append(" · tracked by PayVoice")
         }
 
-        val textLower = cleanText.lowercase()
-        // Only accept completed transactions with an explicit direction. This prevents
-        // OTPs, PINs, balances, dates, and other numbers from becoming transactions.
-        val isUnsuccessful = listOf(
-            "failed", "declined", "pending", "reversed", "cancelled", "canceled",
-            "requested", "initiated", "processing", "in progress"
-        ).any { textLower.contains(it) }
-        if (isUnsuccessful) {
-            Log.d(TAG, "Notification is not a completed payment. Skipping.")
-            return null
+        val notification = NotificationCompat.Builder(this, CHANNEL_TRANSACTIONS)
+            .setSmallIcon(R.drawable.ic_stat_payvoice)
+            .setContentTitle(title)
+            .setContentText(detail)
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$detail\n${dailyLimitHint()}"))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setAutoCancel(true)
+            .setContentIntent(appIntent())
+            .build()
+        notify(TRANSACTION_NOTIFICATION_ID, notification)
+    }
+
+    /** A one-line "how much room is left today" tip shown under each detected payment. */
+    private fun dailyLimitHint(): String {
+        val limit = NativeStore.dailyLimit(applicationContext)
+        if (limit <= 0.0) return "Set a daily limit in Budgets to get spend alerts."
+        val spent = NativeStore.spentToday(applicationContext)
+        val left = limit - spent
+        return if (left >= 0) {
+            "₹${money(left)} left of today's ₹${money(limit)} limit."
+        } else {
+            "₹${money(-left)} over today's ₹${money(limit)} limit."
         }
+    }
 
-        val hasCreditVerb = Regex("\\b(credited|received|deposited|refunded|refund|cashback)\\b")
-            .containsMatchIn(textLower)
-        val hasCreditPhrase = listOf(
-            "sent you", "paid you", "sent to you", "paid to you", "paid to your",
-            "paid into", "transferred to you", "transferred to your", "sent to your"
-        ).any { textLower.contains(it) }
-        val hasDebitVerb = Regex("\\b(debited|debit|spent|withdrawn|withdrawal|purchased|purchase)\\b")
-            .containsMatchIn(textLower)
-        val hasDebitPhrase = listOf(
-            "you paid", "you have paid", "paid to", "you sent", "sent to", "you transferred",
-            "transferred to", "payment made", "payment to", "money sent"
-        ).any { textLower.contains(it) } ||
-            Regex("\\bpayment\\b.{0,30}\\bto\\b").containsMatchIn(textLower) ||
-            Regex("\\b(?:paid|sent)\\s+(?:(?:Rs\\.?|INR|₹)\\s*|[\\d,])").containsMatchIn(textLower)
-
-        val isCredit = hasCreditVerb || hasCreditPhrase
-        val isDebit = (hasDebitVerb || hasDebitPhrase) && !hasCreditPhrase
-        if (isCredit == isDebit) {
-            Log.d(TAG, "Notification has no clear income/expense payment wording. Skipping.")
-            return null
-        }
-        
-        // If it's an SMS app, enforce keyword match and transactional sender checks
-        val isSmsApp = packageName.contains("messaging") || packageName.contains("mms")
-        if (isSmsApp) {
-            if (!isDebit && !isCredit) {
-                Log.d(TAG, "SMS notification did not match debit/credit keywords. Skipping.")
-                return null
-            }
-            if (!isTransactionalSender(title)) {
-                Log.d(TAG, "SMS notification from personal/non-transactional sender ($title). Skipping.")
-                return null
-            }
-        }
-
-        // Prefer amounts explicitly attached to payment wording, with currency-formatted
-        // amounts as a fallback. Never fall back to an arbitrary number in the notification.
-        val contextualCurrencyAmountRegex = Regex(
-            "(?:paid|sent|debited|credited|received|deposited|refunded|cashback|purchase(?:d)?|payment|amount)\\b.{0,24}?(?:Rs\\.?|INR|₹)\\s*([\\d,]+(?:\\.\\d{1,2})?)",
-            RegexOption.IGNORE_CASE
-        )
-        val directAmountRegex = Regex(
-            "(?:paid|sent|debited|credited|received|deposited|refunded|cashback|purchase(?:d)?|payment(?:\\s+of)?|amount(?:\\s+of)?)\\s+(?:(?:by|for|of|with)\\s+)?(?:Rs\\.?|INR|₹)?\\s*([\\d,]+(?:\\.\\d{1,2})?)",
-            RegexOption.IGNORE_CASE
-        )
-        val currencyAmountRegex = Regex("(?:Rs\\.?|INR|₹)\\s*([\\d,]+(?:\\.\\d{1,2})?)", RegexOption.IGNORE_CASE)
-        val amountMatch = contextualCurrencyAmountRegex.find(cleanText)
-            ?: directAmountRegex.find(cleanText)
-            ?: currencyAmountRegex.find(cleanText)
-            ?: (title?.let {
-                contextualCurrencyAmountRegex.find(it)
-                    ?: directAmountRegex.find(it)
-                    ?: currencyAmountRegex.find(it)
-            })
-
-        val amountStr = amountMatch?.groupValues?.get(1)?.replace(",", "")
-        val amount = amountStr?.toDoubleOrNull()?.takeIf { it > 0.0 && it.isFinite() } ?: return null
-
-        val appName = when {
-            packageName.contains("nbu.paisa") -> "Google Pay"
-            packageName.contains("phonepe") -> "PhonePe"
-            packageName.contains("paytm") -> "Paytm"
-            packageName.contains("upiapp") -> "BHIM"
-            packageName.contains("amazon") -> "Amazon Pay"
-            packageName.contains("cred") -> "CRED"
-            packageName.contains("supermoney") -> "Super Money"
-            packageName.contains("navi") -> "Navi"
-            packageName.contains("messaging") || packageName.contains("mms") -> "SMS Alert"
-            packageName.contains("sbi") -> "SBI YONO"
-            packageName.contains("hdfc") -> "HDFC Bank"
-            packageName.contains("icici") -> "ICICI iMobile"
-            packageName.contains("axis") -> "Axis Bank"
-            packageName.contains("kbank") -> "Kotak Bank"
-            packageName.contains("canarabank") -> "Canara Bank"
-            packageName.contains("indianbank") -> "Indian Bank"
-            packageName.contains("unionbank") -> "Union Bank"
-            packageName.contains("fedmobile") -> "Federal Bank"
-            else -> "Bank App"
-        }
-
-        var type = "Expense"
-        var sender = ""
-        var receiver = ""
-        var merchant = ""
-        var bank = ""
-
-        when {
-            // Cashback / Refunds
-            textLower.contains("cashback") -> {
-                type = "Cashback"
-                sender = appName
-            }
-            textLower.contains("refund") -> {
-                type = "Refund"
-                sender = "Merchant"
-            }
-            textLower.contains("failed") || textLower.contains("declined") -> {
-                type = "Failed Payment"
-            }
-            textLower.contains("pending") || textLower.contains("requested") -> {
-                type = "Pending Transaction"
-            }
-            // Received / Credited / Sent you / Paid you
-            isCredit -> {
-                type = "Income"
-                val fromMatch = Regex("(?:received from|credited by|from|sent by|transferred by)\\s+([^.]+)", RegexOption.IGNORE_CASE).find(cleanText)
-                if (fromMatch != null) {
-                    sender = cleanUnwantedSuffix(fromMatch.groupValues[1])
-                } else {
-                    val sentYouMatch = Regex("(.+?)\\s+(?:sent you|paid you|sent to you|paid to you|paid to your|transferred to you|transferred to your|sent to your)", RegexOption.IGNORE_CASE).find(cleanText)
-                    if (sentYouMatch != null) {
-                        sender = cleanUnwantedSuffix(sentYouMatch.groupValues[1])
-                    }
-                }
-            }
-            // Sent / Paid / Debited
-            isDebit -> {
-                type = "Expense"
-                val toMatch = Regex("(?:paid to|sent to|transferred to|to)\\s+([^.]+)", RegexOption.IGNORE_CASE).find(cleanText)
-                if (toMatch != null) {
-                    receiver = cleanUnwantedSuffix(toMatch.groupValues[1])
-                    merchant = receiver
-                }
-            }
-        }
-
-        // Extract bank if mentioned
-        if (textLower.contains("sbi") || appName == "SBI YONO") bank = "SBI"
-        else if (textLower.contains("hdfc") || appName == "HDFC Bank") bank = "HDFC"
-        else if (textLower.contains("icici") || appName == "ICICI iMobile") bank = "ICICI"
-        else if (textLower.contains("axis") || appName == "Axis Bank") bank = "Axis"
-        else if (textLower.contains("kotak") || appName == "Kotak Bank") bank = "Kotak"
-
-        return ParsedTransaction(
-            amount = amount,
-            type = type,
-            sender = sender,
-            receiver = receiver,
-            merchant = merchant,
-            bank = bank,
-            upiApp = appName,
-            timestamp = System.currentTimeMillis(),
-            notificationText = cleanText
+    private fun appIntent(): PendingIntent? {
+        val intent = packageManager.getLaunchIntentForPackage(packageName) ?: return null
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        return PendingIntent.getActivity(
+            this, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
 
-    private fun cleanUnwantedSuffix(text: String): String {
-        var clean = text
-        val suffixes = listOf(
-            "Ref", "RefNo", "UTR", "Transaction ID", "via", "on", "using", "A/c", "Account", "at", "towards", "from", "for"
-        )
-        for (s in suffixes) {
-            val idx = clean.indexOf(" $s", ignoreCase = true)
-            if (idx != -1) {
-                clean = clean.substring(0, idx)
-            }
+    private fun notify(id: Int, notification: android.app.Notification) {
+        try {
+            NotificationManagerCompat.from(this).notify(id, notification)
+        } catch (e: SecurityException) {
+            // POST_NOTIFICATIONS not granted (Android 13+); the in-app alert still shows.
+            Log.w(TAG, "Cannot post notification: ${e.message}")
         }
-        return clean.trim().removeSuffix(".").removeSuffix(",").trim()
     }
 
-    private fun saveTransactionToSharedPrefs(tx: ParsedTransaction) {
-        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+    private fun createNotificationChannels() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val alerts = NotificationChannel(
+            CHANNEL_ALERTS,
+            "Spend limit alerts",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply { description = "Warns you when a payment pushes you past your daily spend limit." }
+
+        val transactions = NotificationChannel(
+            CHANNEL_TRANSACTIONS,
+            "Detected transactions",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply { description = "Confirms each bank credit/debit PayVoice has recorded." }
+
+        manager.createNotificationChannel(alerts)
+        manager.createNotificationChannel(transactions)
+    }
+
+    private fun money(value: Double): String =
+        if (value % 1.0 == 0.0) value.toLong().toString() else String.format(Locale.US, "%.2f", value)
+
+    // ------------------------------------------------------------- persistence
+
+    private fun saveTransactionToSharedPrefs(tx: TransactionParser.Result) {
+        val prefs = flutterPrefs()
         val jsonArrayStr = prefs.getString("flutter.pending_transactions", "[]") ?: "[]"
-        
+
         try {
             val jsonArray = JSONArray(jsonArrayStr)
             val txJson = JSONObject().apply {
@@ -423,12 +263,13 @@ class NotificationService : NotificationListenerService(), TextToSpeech.OnInitLi
                 put("merchant", tx.merchant)
                 put("bank", tx.bank)
                 put("upiApp", tx.upiApp)
-                put("timestamp", tx.timestamp)
+                put("timestamp", System.currentTimeMillis())
                 put("notificationText", tx.notificationText)
+                put("confidence", tx.confidence)
             }
             jsonArray.put(txJson)
             prefs.edit().putString("flutter.pending_transactions", jsonArray.toString()).apply()
-            Log.d(TAG, "Transaction saved to SharedPreferences cache successfully")
+            Log.d(TAG, "Transaction cached for the Flutter ledger")
         } catch (e: Exception) {
             Log.e(TAG, "Error saving transaction to SharedPreferences: ${e.message}")
         }
@@ -460,40 +301,54 @@ class NotificationService : NotificationListenerService(), TextToSpeech.OnInitLi
         return defaultVal
     }
 
-    private fun speakTransaction(tx: ParsedTransaction) {
-        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-        val ttsEnabled = prefs.getBoolean("flutter.enable_voice_alerts", true)
-        if (!ttsEnabled) {
-            Log.d(TAG, "TTS announcements are disabled. Silence.")
-            return
-        }
+    // --------------------------------------------------------------- speaking
 
-        // Check Silent Hours
-        val silentHoursEnabled = prefs.getBoolean("flutter.silent_hours_enabled", false)
-        if (silentHoursEnabled) {
+    private fun ttsAllowed(): Boolean {
+        val prefs = flutterPrefs()
+        if (!prefs.getBoolean("flutter.enable_voice_alerts", true)) {
+            Log.d(TAG, "TTS announcements are disabled. Silence.")
+            return false
+        }
+        if (prefs.getBoolean("flutter.silent_hours_enabled", false)) {
             val startStr = prefs.getString("flutter.silent_hours_start", "22:00") ?: "22:00"
             val endStr = prefs.getString("flutter.silent_hours_end", "06:00") ?: "06:00"
             if (isCurrentTimeInSilentHours(startStr, endStr)) {
                 Log.d(TAG, "Currently in silent hours. Silence.")
-                return
+                return false
             }
         }
+        return true
+    }
 
-        updateTTSLanguage()
-        val langCode = prefs.getString("flutter.language", "en") ?: "en"
-        val speechText = generateAnnouncement(tx, langCode)
-
-        // Set TTS Volume and Speech Rate safely
-        val speechRate = getSafeFloat(prefs, "flutter.tts_speed", 1.0f)
-        val speechVolume = 1.0f
-
+    private fun speak(text: String, utteranceId: String) {
+        val speechRate = getSafeFloat(flutterPrefs(), "flutter.tts_speed", 1.0f)
         tts?.setSpeechRate(speechRate)
-        
         val params = Bundle()
-        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, speechVolume)
+        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+        tts?.speak(text, TextToSpeech.QUEUE_ADD, params, utteranceId)
+        Log.d(TAG, "Announced: $text")
+    }
 
-        tts?.speak(speechText, TextToSpeech.QUEUE_FLUSH, params, "transaction_speech_id")
-        Log.d(TAG, "Announced: $speechText (Speed: $speechRate, Volume: $speechVolume)")
+    private fun speakTransaction(tx: TransactionParser.Result) {
+        if (!ttsAllowed()) return
+        updateTTSLanguage()
+        val langCode = flutterPrefs().getString("flutter.language", "en") ?: "en"
+        speak(generateAnnouncement(tx, langCode), "transaction_speech_id")
+    }
+
+    private fun speakLimitExceeded(limit: Double, spent: Double) {
+        if (!ttsAllowed()) return
+        updateTTSLanguage()
+        val langCode = flutterPrefs().getString("flutter.language", "en") ?: "en"
+        val limitText = money(limit)
+        val spentText = money(spent)
+        val message = when (langCode) {
+            "hi" -> "Saavdhaan. Aaj ka kharch $spentText rupaye ho gaya hai. Aapki daily limit $limitText rupaye se zyada hai."
+            "kn" -> "ಎಚ್ಚರಿಕೆ. ಇಂದಿನ ಖರ್ಚು $spentText ರೂಪಾಯಿ ಆಗಿದೆ. ನಿಮ್ಮ ದೈನಂದಿನ ಮಿತಿ $limitText ರೂಪಾಯಿ ಮೀರಿದೆ."
+            "ta" -> "எச்சரிக்கை. இன்றைய செலவு $spentText ரூபாய் ஆகிவிட்டது. உங்கள் தினசரி வரம்பு $limitText ரூபாயை தாண்டிவிட்டது."
+            else -> "Alert. Today's spending is $spentText rupees. You have exceeded your daily limit of $limitText rupees."
+        }
+        speak(message, "limit_exceeded_speech_id")
     }
 
     private fun isCurrentTimeInSilentHours(start: String, end: String): Boolean {
@@ -518,9 +373,8 @@ class NotificationService : NotificationListenerService(), TextToSpeech.OnInitLi
         }
     }
 
-    private fun generateAnnouncement(tx: ParsedTransaction, lang: String): String {
-        val amountInt = tx.amount.toInt()
-        val amountText = if (tx.amount % 1.0 == 0.0) "$amountInt" else String.format("%.2f", tx.amount)
+    private fun generateAnnouncement(tx: TransactionParser.Result, lang: String): String {
+        val amountText = money(tx.amount)
 
         return when (lang) {
             "hi" -> { // Hindi
@@ -586,15 +440,3 @@ class NotificationService : NotificationListenerService(), TextToSpeech.OnInitLi
         }
     }
 }
-
-data class ParsedTransaction(
-    val amount: Double,
-    val type: String,
-    val sender: String,
-    val receiver: String,
-    val merchant: String,
-    val bank: String,
-    val upiApp: String,
-    val timestamp: Long,
-    val notificationText: String
-)

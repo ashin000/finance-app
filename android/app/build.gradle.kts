@@ -68,4 +68,8 @@ flutter {
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
+
+    // TransactionParser is pure Kotlin so its rules can be unit tested on the JVM:
+    // ./gradlew :app:testDebugUnitTest
+    testImplementation("junit:junit:4.13.2")
 }

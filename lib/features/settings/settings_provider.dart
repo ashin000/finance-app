@@ -1,12 +1,17 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../services/native/method_channel_service.dart';
+
 class SettingsState {
   final bool isDarkMode;
   final String language;
   final bool enableVoiceAlerts;
   final double ttsSpeed;
   final bool useBiometrics;
+
+  /// Post a silent notification for every credit/debit PayVoice records.
+  final bool transactionNotifications;
   final Map<String, bool> enabledApps;
 
   SettingsState({
@@ -15,6 +20,7 @@ class SettingsState {
     required this.enableVoiceAlerts,
     required this.ttsSpeed,
     required this.useBiometrics,
+    required this.transactionNotifications,
     required this.enabledApps,
   });
 
@@ -24,6 +30,7 @@ class SettingsState {
     bool? enableVoiceAlerts,
     double? ttsSpeed,
     bool? useBiometrics,
+    bool? transactionNotifications,
     Map<String, bool>? enabledApps,
   }) {
     return SettingsState(
@@ -32,6 +39,7 @@ class SettingsState {
       enableVoiceAlerts: enableVoiceAlerts ?? this.enableVoiceAlerts,
       ttsSpeed: ttsSpeed ?? this.ttsSpeed,
       useBiometrics: useBiometrics ?? this.useBiometrics,
+      transactionNotifications: transactionNotifications ?? this.transactionNotifications,
       enabledApps: enabledApps ?? this.enabledApps,
     );
   }
@@ -66,6 +74,7 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
           enableVoiceAlerts: true,
           ttsSpeed: 1.0,
           useBiometrics: false,
+          transactionNotifications: true,
           enabledApps: {},
         )) {
     _loadSettings();
@@ -85,8 +94,13 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
       enableVoiceAlerts: _prefs.getBool('enable_voice_alerts') ?? true,
       ttsSpeed: _prefs.getDouble('tts_speed') ?? 1.0,
       useBiometrics: _prefs.getBool('use_biometrics') ?? false,
+      transactionNotifications: _prefs.getBool('transaction_notifications') ?? true,
       enabledApps: appsMap,
     );
+
+    // Keep the background listener in step with the stored preference.
+    await MethodChannelService.instance
+        .setTransactionNotifications(state.transactionNotifications);
   }
 
   Future<void> toggleDarkMode(bool value) async {
@@ -112,6 +126,12 @@ class SettingsNotifier extends StateNotifier<SettingsState> {
   Future<void> setBiometrics(bool value) async {
     await _prefs.setBool('use_biometrics', value);
     state = state.copyWith(useBiometrics: value);
+  }
+
+  Future<void> setTransactionNotifications(bool value) async {
+    await _prefs.setBool('transaction_notifications', value);
+    state = state.copyWith(transactionNotifications: value);
+    await MethodChannelService.instance.setTransactionNotifications(value);
   }
 
   Future<void> toggleAppEnabled(String packageName, bool value) async {

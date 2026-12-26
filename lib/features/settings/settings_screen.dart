@@ -4,6 +4,8 @@ import 'package:local_auth/local_auth.dart';
 import '../../core/theme/theme.dart';
 import '../../core/localization/app_localizations.dart';
 import '../auth/auth_provider.dart';
+import '../insights/daily_limit_provider.dart';
+import '../insights/daily_limit_widgets.dart';
 import '../../services/native/method_channel_service.dart';
 import 'settings_provider.dart';
 
@@ -13,6 +15,7 @@ class SettingsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(settingsProvider);
+    final limitState = ref.watch(dailyLimitProvider);
     final l10n = ref.watch(localizationsProvider);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final textSecondary = isDark ? AppTheme.textSecondaryDark : AppTheme.textSecondaryLight;
@@ -104,6 +107,45 @@ class SettingsScreen extends ConsumerWidget {
                         ),
                       ],
                     ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 24),
+            _buildSectionHeader(context, "Spend Alerts"),
+            const SizedBox(height: 12),
+            Card(
+              child: Column(
+                children: [
+                  ListTile(
+                    title: const Text("Daily spend limit"),
+                    subtitle: Text(
+                      limitState.hasLimit
+                          ? "₹${limitState.limit.toStringAsFixed(0)} a day"
+                            "${limitState.isAuto ? ' (set by AI)' : ''}"
+                          : "Not set - no limit alerts will fire",
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => showDailyLimitDialog(context, ref),
+                  ),
+                  const Divider(height: 1),
+                  SwitchListTile(
+                    title: const Text("Transaction notifications"),
+                    subtitle: const Text("Confirm each credit/debit PayVoice records"),
+                    value: settings.transactionNotifications,
+                    activeColor: accentColor,
+                    onChanged: (val) {
+                      ref.read(settingsProvider.notifier).setTransactionNotifications(val);
+                    },
+                  ),
+                  const Divider(height: 1),
+                  ListTile(
+                    title: const Text("Alert permission"),
+                    subtitle: const Text("Allow PayVoice to post limit-exceeded alerts"),
+                    trailing: const Icon(Icons.open_in_new_rounded, size: 18),
+                    onTap: () {
+                      MethodChannelService.instance.requestAlertNotificationsPermission();
+                    },
                   ),
                 ],
               ),

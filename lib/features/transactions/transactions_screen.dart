@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/theme.dart';
 import '../../core/localization/app_localizations.dart';
+import '../insights/ai_advisor.dart';
+import '../insights/daily_limit_provider.dart';
 import '../../models/transaction_model.dart';
 import 'transactions_provider.dart';
 import 'package:intl/intl.dart';
@@ -351,7 +353,48 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
                   _buildDetailRow(context, "Party Details", tx.sender.isNotEmpty ? tx.sender : (tx.receiver.isNotEmpty ? tx.receiver : "N/A")),
                   _buildDetailRow(context, "Time & Date", DateFormat('dd MMMM yyyy, hh:mm a').format(tx.timestamp)),
                   _buildDetailRow(context, "Sync Status", tx.isSynced ? "Synced to Cloud" : "Stored Offline Only"),
-                  
+
+                  // AI reading of this specific payment
+                  Builder(builder: (context) {
+                    final suggestions = AiAdvisor.suggestionsForTransaction(
+                      tx,
+                      ref.read(transactionsProvider),
+                      dailyLimit: ref.read(dailyLimitProvider).limit,
+                    );
+                    if (suggestions.isEmpty) return const SizedBox(height: 16);
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 16),
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: AppTheme.primaryLight.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Row(
+                              children: [
+                                Icon(Icons.auto_awesome_rounded, size: 15, color: AppTheme.primaryLight),
+                                SizedBox(width: 6),
+                                Text(
+                                  "AI Suggestions",
+                                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            ...suggestions.map((s) => Padding(
+                                  padding: const EdgeInsets.only(bottom: 4),
+                                  child: Text("- $s", style: const TextStyle(fontSize: 12, height: 1.4)),
+                                )),
+                          ],
+                        ),
+                      ),
+                    );
+                  }),
+
                   const SizedBox(height: 16),
                   Text(l10n.translate('raw_notification_text'), style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
                   const SizedBox(height: 4),
